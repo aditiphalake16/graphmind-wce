@@ -5,4 +5,7 @@ pydantic
 pydantic-settings
 python-dotenv
 httpx
+PyPDF2
+python-docx
+python-multipart
 

@@ -56,6 +56,11 @@ Return ONLY valid JSON with this exact structure:
 
 Guidelines:
 - ALWAYS choose an event_type; do NOT omit it.
+- Company extraction:
+  - If the message names a specific employer/company (e.g. "I attended a Google interview", "interview at Amazon", "Microsoft HR round"),
+    set "company" to ONLY the company name (e.g. "Google", "Amazon", "Microsoft").
+  - Do not include phrases like "at", "interview", "company".
+  - If no company is explicitly mentioned, set "company" to null.
 - If the message contains any useful interview / learning information
   (topics, strengths, weaknesses), populate the corresponding fields.
 - Only leave topics/strengths/weaknesses empty when there is genuinely no
@@ -113,6 +118,15 @@ async def extract_memory(message: ChatMessage) -> ExtractionResult | None:
     weak_points_raw = raw.get("weak_points") or []
     weak_points: list[WeakPointPayload] = []
 
+    # Normalize company name extracted by the LLM.
+    company = raw.get("company")
+    if isinstance(company, str):
+        company = company.strip()
+        # Basic cleanup of common "unknown" placeholders.
+        lowered = company.lower()
+        if lowered in {"", "unknown", "null", "none", "n/a"}:
+            company = None
+
     for wp in weak_points_raw:
         try:
             weak_points.append(
@@ -129,8 +143,9 @@ async def extract_memory(message: ChatMessage) -> ExtractionResult | None:
     return ExtractionResult(
         user_id=message.user_id,
         original_text=message.text,
-        company=raw.get("company"),
+        company=company,
         topics=topics,
+        strengths=raw.get("strengths") or [],
         weak_points=weak_points,
         question_text=raw.get("question_text"),
         interview_timestamp=raw.get("interview_timestamp") or message.timestamp,

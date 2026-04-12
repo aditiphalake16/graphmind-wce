@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 import httpx
 
@@ -29,19 +29,31 @@ STRICT RULES:
 
 
 def format_memory_for_llm(weak_points: List[Dict[str, Any]]) -> str:
-    """Serialize memory slices as a compact JSON string for the LLM."""
-    return json.dumps(weak_points, ensure_ascii=False, indent=2)
+    """Serialize memory slices as a compact JSON string for the LLM.
+
+    Keep it compact for faster context assembly and fewer input tokens.
+    """
+    # Only include fields needed by the LLM to reduce context size.
+    slim: List[Dict[str, Any]] = []
+    for wp in weak_points:
+        slim.append(
+            {
+                "weak_description": wp.get("weak_description"),
+                "weak_confidence_score": wp.get("weak_confidence_score"),
+                "topics": wp.get("topics"),
+                "company_name": wp.get("company_name"),
+            }
+        )
+    return json.dumps(slim, ensure_ascii=False)
 
 
 async def call_llm_for_revision_advice(
-    user_question: str, weak_points: List[Dict[str, Any]]
+    user_question: str, weak_points: List[Dict[str, Any]], memory_json: str
 ) -> str:
     """Call the LLM to generate revision advice, grounded in memory."""
     if not weak_points:
         # Enforce required behavior without even calling the LLM.
         return "I don't know yet. I need more interview history before I can suggest targeted revisions."
-
-    memory_json = format_memory_for_llm(weak_points)
     payload = {
         "model": settings.llm_model,
         "messages": [
@@ -71,15 +83,6 @@ async def call_llm_for_revision_advice(
     return data["choices"][0]["message"]["content"]
 
 
-def retrieve_memory_for_revision(user_id: str, limit: int = 10) -> Tuple[List[Dict[str, Any]], float]:
-    """Graph-first retrieval + timing (ms), without any LLM calls."""
-    start = time.perf_counter()
-    weak_points = neo4j_client.get_weak_points_for_revision(user_id=user_id, limit=limit)
-    end = time.perf_counter()
-    elapsed_ms = (end - start) * 1000.0
-    return weak_points, elapsed_ms
-
-
 async def build_revision_answer(
     user_id: str, question: str, max_items: int = 10
 ) -> RevisionAnswer:
@@ -89,11 +92,28 @@ async def build_revision_answer(
     - Answer is grounded in retrieved memory.
     - Returns citations for transparency.
     """
-    weak_points, retrieval_time_ms = retrieve_memory_for_revision(
+    # Measure ONLY:
+    # - graph query time
+    # - context assembly time
+    # EXCLUDE:
+    # - LLM generation time (measured separately)
+    graph_start = time.perf_counter()
+    weak_points = neo4j_client.get_weak_points_for_revision(
         user_id=user_id, limit=max_items
     )
+    graph_time_ms = (time.perf_counter() - graph_start) * 1000.0
 
-    answer_text = await call_llm_for_revision_advice(question, weak_points)
+    context_start = time.perf_counter()
+    memory_json = format_memory_for_llm(weak_points)
+    context_time_ms = (time.perf_counter() - context_start) * 1000.0
+
+    retrieval_time_ms = graph_time_ms + context_time_ms
+
+    llm_start = time.perf_counter()
+    answer_text = await call_llm_for_revision_advice(
+        question, weak_points, memory_json=memory_json
+    )
+    llm_time_ms = (time.perf_counter() - llm_start) * 1000.0
 
     citations: List[MemoryCitation] = []
     for record in weak_points:
@@ -110,6 +130,7 @@ async def build_revision_answer(
     return RevisionAnswer(
         answer=answer_text,
         retrieval_time_ms=retrieval_time_ms,
+        llm_time_ms=llm_time_ms,
         citations=citations,
     )
 

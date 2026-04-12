@@ -31,10 +31,41 @@ This project implements an **automatic, graph-based memory system** for intervie
 
 ### Running the Project (High Level)
 
-1. Configure environment variables (see `backend/app/config.py` once created).
+1. Configure environment variables in a root `.env` file or your shell.
 2. Start Neo4j and create a database for this app.
-3. Install backend dependencies and run FastAPI with Uvicorn.
-4. Run the Streamlit UI to talk to the assistant.
+3. Install dependencies from `requirements.txt`.
+4. Start the backend and frontend servers.
 
-Implementation is built incrementally; not all features may be completed yet. Check `backend/app` files for current capabilities.
+## How to Run
+
+### Option A — Windows one-click
+
+Double-click `run.bat` from the project root.
+
+### Option B — Manual (two terminals)
+
+Terminal 1 (Backend):
+
+```powershell
+cd D:\Neo4try
+uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Terminal 2 (Frontend):
+
+```powershell
+cd D:\Neo4try
+streamlit run frontend\streamlit_app.py
+```
+
+### Verify the services
+
+- Backend health: `http://127.0.0.1:8000/health`
+- API docs: `http://127.0.0.1:8000/docs`
+
+### Notes
+
+- The backend code lives in `backend/app/main.py`.
+- The Streamlit UI is `frontend/streamlit_app.py`.
+- If the frontend cannot reach the backend, the UI now displays a clear startup error.
 
