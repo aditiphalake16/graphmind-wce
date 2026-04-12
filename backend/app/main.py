@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
 
+from .config import settings
 from .graph import neo4j_client
 from .memory_extractor import extract_memory
 from .models import ChatMessage, ExtractionResult, RevisionAnswer, RevisionQuery
 from .retrieval import build_revision_answer
+from .resume_interview import router as resume_interview_router
+from .roadmap import router as roadmap_router
 
 
 app = FastAPI(
@@ -17,10 +20,36 @@ app = FastAPI(
     ),
 )
 
+app.include_router(resume_interview_router)
+app.include_router(roadmap_router)
+
 
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok"}
+
+
+@app.on_event("startup")
+async def startup_checks() -> None:
+    required = [
+        "neo4j_uri",
+        "neo4j_user",
+        "neo4j_password",
+        "llm_api_base",
+        "llm_api_key",
+        "llm_model",
+    ]
+    missing = [key for key in required if not getattr(settings, key, None)]
+    if missing:
+        print(f"[STARTUP ERROR] Missing environment values: {missing}")
+    else:
+        print("[STARTUP OK] All required environment values found.")
+        try:
+            with neo4j_client.session() as session:
+                session.run("RETURN 1")
+            print("[STARTUP OK] Neo4j connectivity validated.")
+        except Exception as exc:
+            print(f"[STARTUP ERROR] Neo4j connection failed: {exc}")
 
 
 @app.post("/ingest_chat", response_model=dict)
@@ -45,7 +74,16 @@ async def ingest_chat(message: ChatMessage) -> dict:
         return {"stored": False, "reason": "no_interview_event_detected"}
 
     payload = extraction.dict()
-    neo4j_client.upsert_interview_memory(payload)
+    try:
+        neo4j_client.upsert_interview_memory(payload)
+    except Exception as exc:
+        # Aura connectivity/routing can be transient; keep the UI alive.
+        return {
+            "stored": False,
+            "reason": "neo4j_error",
+            "detail": str(exc),
+        }
+
     return {"stored": True, "extraction": payload}
 
 
@@ -79,5 +117,11 @@ async def user_graph(user_id: str) -> dict:
     """
     graph_data = neo4j_client.get_user_mindmap(user_id=user_id)
     return graph_data
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=8000, reload=True)
 
 

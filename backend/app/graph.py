@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from typing import Any, Dict, Generator, List
 
@@ -80,16 +81,17 @@ class Neo4jClient:
 
         MERGE (i:Interview {
             user_id: $user_id,
-            company: $company,
             raw_timestamp: $interview_timestamp
         })
           ON CREATE SET
             i.timestamp = timestamp(),
             i.confidence_score = $confidence_score,
             i.source = $source,
+            i.company = $company,
             i.last_reinforced = timestamp()
           ON MATCH SET
-            i.last_reinforced = timestamp()
+            i.last_reinforced = timestamp(),
+            i.company = $company
 
         MERGE (u)-[:ATTENDED]->(i)
         MERGE (i)-[:AT_COMPANY]->(comp)
@@ -107,7 +109,10 @@ class Neo4jClient:
           ON MATCH SET
             m.last_reinforced = timestamp()
 
-        WITH u, i, comp, m, $topics AS topics, $weak_points AS weak_points,
+        WITH u, i, comp, m,
+             $topics AS topics,
+             coalesce($strengths, []) AS strengths,
+             $weak_points AS weak_points,
              $question_text AS question_text,
              $source AS source,
              $confidence_score AS confidence_score
@@ -149,6 +154,44 @@ class Neo4jClient:
             ON MATCH SET
               wrel.last_reinforced = timestamp(),
               wrel.confidence = confidence_score
+        )
+
+        // Strong points
+        FOREACH (strengthName IN strengths |
+          MERGE (stp:StrongPoint {
+            user_id: u.user_id,
+            description: strengthName
+          })
+            ON CREATE SET
+              stp.timestamp = timestamp(),
+              stp.confidence_score = confidence_score,
+              stp.source = source,
+              stp.last_reinforced = timestamp()
+            ON MATCH SET
+              stp.last_reinforced = timestamp(),
+              stp.confidence_score = confidence_score
+
+          MERGE (t:Topic {name: strengthName})
+            ON CREATE SET
+              t.timestamp = timestamp(),
+              t.confidence_score = confidence_score,
+              t.source = source,
+              t.last_reinforced = timestamp()
+            ON MATCH SET
+              t.last_reinforced = timestamp()
+
+          // Connect strength to the user + topic with relationship metadata
+          MERGE (u)-[srel:STRONG_IN]->(t)
+            ON CREATE SET
+              srel.timestamp = timestamp(),
+              srel.confidence = confidence_score,
+              srel.source = source,
+              srel.last_reinforced = timestamp()
+            ON MATCH SET
+              srel.last_reinforced = timestamp(),
+              srel.confidence = confidence_score
+
+          MERGE (stp)-[:RELATED_TO]->(t)
         )
 
         // AnswerAttempt and WeakPoint nodes
@@ -224,11 +267,7 @@ class Neo4jClient:
           weak.timestamp AS weak_timestamp,
           topics,
           id(attempt) AS attempt_id,
-          attempt.description AS attempt_description,
-          attempt.timestamp AS attempt_timestamp,
-          q.text AS question_text,
           id(q) AS question_id,
-          i.raw_timestamp AS interview_timestamp,
           id(i) AS interview_id,
           c.name AS company_name,
           id(c) AS company_id
@@ -240,13 +279,222 @@ class Neo4jClient:
             result = session.run(query, user_id=user_id, limit=limit)
             return [record.data() for record in result]
 
+    def get_user_weak_points(self, user_id: str) -> List[str]:
+        """Return a list of weak point descriptions for the given user."""
+        query = """
+        MATCH (u:User {id: $user_id})-[:ATTENDED]->(i:Interview)
+        OPTIONAL MATCH (i)-[:ASKED]->(q:Question)
+        OPTIONAL MATCH (attempt:AnswerAttempt {user_id: $user_id})-[:ANSWERS]->(q)
+        OPTIONAL MATCH (attempt)-[:HAS_WEAKNESS]->(weak:WeakPoint {user_id: $user_id})
+        WITH weak
+        ORDER BY weak.timestamp DESC
+        RETURN DISTINCT weak.description AS description
+        """
+
+        with self.session() as session:
+            result = session.run(query, user_id=user_id)
+            return [record["description"] for record in result if record["description"] is not None]
+
+    def store_resume(self, user_id: str, session_id: str, resume_data: Dict[str, Any]) -> None:
+        resume_json = json.dumps(resume_data)
+        query = """
+        MERGE (u:User {id: $user_id})
+          ON CREATE SET u.created_at = timestamp(), u.user_id = $user_id
+
+        MERGE (r:Resume {session_id: $session_id})
+          ON CREATE SET
+            r.candidate_name = $candidate_name,
+            r.resume_summary = $resume_summary,
+            r.total_experience_years = $total_experience_years,
+            r.target_role = $target_role,
+            r.target_company = $target_company,
+            r.resume_json = $resume_json,
+            r.created_at = timestamp()
+          ON MATCH SET
+            r.resume_summary = $resume_summary,
+            r.total_experience_years = $total_experience_years,
+            r.target_role = $target_role,
+            r.target_company = $target_company,
+            r.resume_json = $resume_json,
+            r.last_reinforced = timestamp()
+
+        MERGE (u)-[:HAS_RESUME]->(r)
+
+        WITH r, $skills AS skills, $projects AS projects
+        FOREACH (skillName IN coalesce(skills, []) |
+          MERGE (sk:Skill {name: skillName})
+          MERGE (r)-[:LISTS_SKILL]->(sk)
+        )
+
+        FOREACH (proj IN coalesce(projects, []) |
+          MERGE (p:Project {
+            name: coalesce(proj.name, 'Unnamed project'),
+            session_id: $session_id
+          })
+            ON CREATE SET
+              p.description = coalesce(proj.description, ''),
+              p.technologies = coalesce(proj.technologies, []),
+              p.impact = coalesce(proj.impact, ''),
+              p.created_at = timestamp()
+            ON MATCH SET
+              p.description = coalesce(proj.description, ''),
+              p.technologies = coalesce(proj.technologies, []),
+              p.impact = coalesce(proj.impact, ''),
+              p.last_reinforced = timestamp()
+          MERGE (r)-[:INCLUDES_PROJECT]->(p)
+        )
+        """
+
+        with self.session() as session:
+            session.run(
+                query,
+                user_id=user_id,
+                session_id=session_id,
+                candidate_name=resume_data.get("candidate_name", "Unknown"),
+                resume_summary=resume_data.get("resume_summary", ""),
+                total_experience_years=resume_data.get("total_experience_years", 0.0),
+                target_role=resume_data.get("target_role", ""),
+                target_company=resume_data.get("target_company", ""),
+                resume_json=resume_json,
+                skills=resume_data.get("skills", []),
+                projects=resume_data.get("projects", []),
+            )
+
+    def store_roadmap(
+        self,
+        user_id: str,
+        company_name: str,
+        role: str,
+        days_left: int,
+        roadmap_text: str,
+    ) -> int:
+        query = """
+        MERGE (u:User {id: $user_id})
+          ON CREATE SET u.created_at = timestamp(), u.user_id = $user_id
+
+        MERGE (c:Company {name: $company_name})
+          ON CREATE SET c.timestamp = timestamp()
+          ON MATCH SET c.last_reinforced = timestamp()
+
+        MERGE (r:Roadmap {
+            user_id: $user_id,
+            company_name: $company_name,
+            role: $role
+        })
+          ON CREATE SET
+            r.days_left = $days_left,
+            r.roadmap_text = $roadmap_text,
+            r.created_at = timestamp()
+          ON MATCH SET
+            r.days_left = $days_left,
+            r.roadmap_text = $roadmap_text,
+            r.last_reinforced = timestamp()
+
+        MERGE (u)-[:HAS_ROADMAP]->(r)
+        MERGE (r)-[:FOR_COMPANY]->(c)
+        """
+
+        with self.session() as session:
+            result = session.run(
+                query,
+                user_id=user_id,
+                company_name=company_name,
+                role=role,
+                days_left=days_left,
+                roadmap_text=roadmap_text,
+            )
+            return result.consume().counters.nodes_created
+
+    def get_resume_data(self, session_id: str) -> Dict[str, Any] | None:
+        query = """
+        MATCH (r:Resume {session_id: $session_id})
+        RETURN r.resume_json AS resume_json
+        """
+
+        with self.session() as session:
+            result = session.run(query, session_id=session_id)
+            record = result.single()
+            if record is None or record["resume_json"] is None:
+                return None
+            return json.loads(record["resume_json"])
+
+    def store_interview_session(
+        self,
+        user_id: str,
+        session_id: str,
+        company_name: str,
+        role: str,
+        score: float,
+        strengths: List[str],
+        weak_points: List[str],
+        topics: List[str],
+        interview_summary: str,
+    ) -> int:
+        query = """
+        MERGE (u:User {id: $user_id})
+          ON CREATE SET u.created_at = timestamp(), u.user_id = $user_id
+
+        MERGE (c:Company {name: $company_name})
+          ON CREATE SET c.timestamp = timestamp()
+          ON MATCH SET c.last_reinforced = timestamp()
+
+        MERGE (s:InterviewSession {session_id: $session_id})
+          ON CREATE SET
+            s.role = $role,
+            s.overall_score = $score,
+            s.interview_summary = $interview_summary,
+            s.created_at = timestamp()
+          ON MATCH SET
+            s.overall_score = $score,
+            s.interview_summary = $interview_summary,
+            s.last_reinforced = timestamp()
+
+        MERGE (u)-[:HAD_SESSION]->(s)
+        MERGE (s)-[:AT_COMPANY]->(c)
+
+        WITH s, $strengths AS strengths, $weak_points AS weak_points, $topics AS topics
+        FOREACH (strong IN coalesce(strengths, []) |
+          MERGE (sp:StrongPoint {description: strong})
+            ON CREATE SET sp.timestamp = timestamp()
+            ON MATCH SET sp.last_reinforced = timestamp()
+          MERGE (s)-[:IDENTIFIED_STRENGTH]->(sp)
+        )
+
+        FOREACH (weak IN coalesce(weak_points, []) |
+          MERGE (wp:WeakPoint {user_id: $user_id, description: weak})
+            ON CREATE SET wp.timestamp = timestamp()
+            ON MATCH SET wp.last_reinforced = timestamp()
+          MERGE (s)-[:IDENTIFIED_WEAKNESS]->(wp)
+          FOREACH (topicName IN coalesce(topics, []) |
+            MERGE (t:Topic {name: topicName})
+              ON CREATE SET t.timestamp = timestamp()
+              ON MATCH SET t.last_reinforced = timestamp()
+            MERGE (wp)-[:SHOULD_STUDY]->(t)
+          )
+        )
+        """
+
+        with self.session() as session:
+            result = session.run(
+                query,
+                user_id=user_id,
+                company_name=company_name,
+                role=role,
+                score=score,
+                strengths=strengths,
+                weak_points=weak_points,
+                topics=topics,
+                interview_summary=interview_summary,
+            )
+            return result.consume().counters.nodes_created
+
     def get_user_mindmap(self, user_id: str) -> Dict[str, Any]:
         """Return a simplified node/edge graph for a user's interview memory.
 
         This is used by the UI to render a mind-map style visualization.
         """
         query = """
-        MATCH (u:User {user_id: $user_id})-[:ATTENDED]->(i:Interview)
+        MATCH (u:User {id: $user_id})-[:ATTENDED]->(i:Interview)
         OPTIONAL MATCH (i)-[:AT_COMPANY]->(c:Company)
         OPTIONAL MATCH (i)-[:ASKED]->(q:Question)
         OPTIONAL MATCH (a:AnswerAttempt {user_id: $user_id})-[:ANSWERS]->(q)

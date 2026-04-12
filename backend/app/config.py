@@ -1,5 +1,5 @@
-import os
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings
@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     app_env: str = Field("dev", env="APP_ENV")
 
     class Config:
-        env_file = ".env"
+        env_file = str(Path(__file__).resolve().parents[2] / ".env")
         case_sensitive = False
 
 

@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+streamlit
+httpx
+neo4j
+pydantic
+requests
+python-dotenv
+PyPDF2
+python-docx
+python-multipart
